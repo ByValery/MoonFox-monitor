@@ -8,6 +8,13 @@ __pycache__/
 *.log
 *.tmp
 *.pid
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.env.*
+node_modules/
 outputs/
 runtime/
 

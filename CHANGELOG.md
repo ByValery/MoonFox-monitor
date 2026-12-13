@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.5 - 2026-12-13
+
+- Added hourly summaries, availability calendars, incident history and daily SQLite backups.
+- Added per-object thresholds, dependency rules, quiet hours and delayed alerts.
+- Restored Telegram commands and added daily summaries and queued notifications.
+- Added dashboard layout controls, TV mode, system health and SNMP agent uptime.
+- Fixed stalled refreshes, concurrent edits, HTTP error handling and incomplete reports.
+- Added optional Windows service, tray application and startup installation.
+- Protected existing SQLite data from legacy JSON imports and fixed the Windows launcher fallback to system Python.
+
 ## 0.7.0 - 2026-08-25
 
 The big one: MoonFox moved off the old PowerShell/JSON runtime onto a Python + SQLite backend, and gained a full network map. Everything below shipped as one continuous line of work and is being published as a single release.

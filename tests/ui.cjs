@@ -1,0 +1,41 @@
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),cp=require('node:child_process'),assert=require('node:assert/strict')
+const {chromium}=require(process.env.PLAYWRIGHT_PATH||'playwright')
+const root=path.resolve(__dirname,'..')
+async function run(){
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'moonfox-ui-'))
+ for(const f of ['index.html','moonfox_server.py','js','css','assets'])fs.cpSync(path.join(root,f),path.join(tmp,f),{recursive:true})
+ const portable=path.join(root,'runtime/python/python.exe')
+ const child=cp.spawn(fs.existsSync(portable)?portable:'python',['-B','moonfox_server.py','--managed','--no-open','--port','18743'],{cwd:tmp,windowsHide:true})
+ child.stderr.pipe(process.stderr)
+ let browser
+ try{
+  await new Promise((ok,fail)=>{child.once('error',fail);child.stdout.once('data',ok);child.once('exit',()=>fail(Error('server stopped')))})
+  browser=await chromium.launch({channel:'msedge',headless:true})
+  const page=await browser.newPage({viewport:{width:1600,height:960}})
+  page.setDefaultTimeout(5000)
+  const errors=[]
+  page.on('pageerror',e=>errors.push(String(e)))
+  await page.goto('http://127.0.0.1:18743/')
+  await page.evaluate(async()=>{await api('/api/site/add',{url:'http://127.0.0.1:18743/',name:'Test'});await checkNow();await load()})
+  await page.click('#sitePreview .objectLink')
+  await page.selectOption('#preset','1000,3000,2')
+  await page.click('#ruleForm button')
+  await page.waitForSelector('#ops',{state:'hidden'})
+  await page.click('#healthButton')
+  await page.waitForSelector('#sysSave')
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>openLayout())
+  assert.equal(await page.locator('.widgetRow').count(),6)
+  await page.click('#widgetSave')
+  await page.click('[data-page=events]')
+  await page.waitForSelector('#eventNumber:not(:empty)')
+  assert.deepEqual(errors,[])
+  console.log('PASS Edge: overview, object, template, system, widgets, events')
+ }finally{
+  child.stdin.end()
+  if(browser)await browser.close()
+  if(child.pid && child.exitCode===null && !child.signalCode)await new Promise(ok=>child.once('exit',ok))
+  fs.rmSync(tmp,{recursive:true,force:true})
+ }
+}
+run().catch(e=>{console.error(e);process.exitCode=1})

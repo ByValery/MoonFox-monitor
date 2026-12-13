@@ -177,12 +177,16 @@ function previewThemeFromForm(){
 }
 
 async function api(p,d){
-  let o={method:d?'POST':'GET',headers:{'Content-Type':'application/json;charset=utf-8'}};
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),p==='/api/state'||p==='/api/history/query'?30000:120000);
+  let o={method:d?'POST':'GET',headers:{'Content-Type':'application/json;charset=utf-8'},signal:controller.signal};
+  try{
   if(d)o.body=JSON.stringify(d);
   let r=await fetch(p,o);
   let text=await r.text();
   if(!r.ok) throw new Error(text||('HTTP '+r.status));
   try{return JSON.parse(text)}catch(e){return {ok:true,raw:text}}
+  }finally{clearTimeout(timeout)}
 }
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
 // For interpolating a value into a single-quoted JS string literal that itself sits inside an
@@ -211,7 +215,7 @@ function showPage(id){
   // here: a modal overlay covers the whole page while shown, so the user couldn't have clicked a
   // nav button to get here in the first place if editLock were legitimately held by an open modal.
   if(prevActive&&prevActive.id==='settings'&&id!=='settings'){settingsDirty=false;unlockEdit()}
-  document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$(id).classList.add('active');document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.page===id));$('pageTitle').textContent=tr(pageNames[id][0]);$('pageDesc').textContent=tr(pageNames[id][1]);if(id==='overview'||id==='graphs')setTimeout(renderGraphs,0);if(id==='overview')setTimeout(renderTables,0);if(id==='map')setTimeout(renderMap,0)}
+  document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$(id).classList.add('active');document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.page===id));$('pageTitle').textContent=tr(pageNames[id][0]);$('pageDesc').textContent=tr(pageNames[id][1]);if(id==='overview'||id==='graphs')setTimeout(renderGraphs,0);if(id==='overview')setTimeout(renderTables,0);if(id==='events')renderEvents();if(id==='map')setTimeout(renderMap,0)}
 document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>showPage(b.dataset.page));
 function keepLocalOverviewSettings(nextState){
   if((!settingsSaveInFlight&&Date.now()>settingsProtectUntil)||!nextState||!nextState.settings)return nextState;
@@ -227,6 +231,8 @@ async function load(){
   try{
     state=keepLocalTopology(keepLocalOverviewSettings(await api('/api/state')));
     render();
+  }catch(e){
+    console.error('State refresh failed; the next refresh will retry',e);
   }finally{
     loadInFlight=false;
     if(loadQueued){loadQueued=false;setTimeout(load,0)}
@@ -234,7 +240,7 @@ async function load(){
 }
 async function checkNow(){state=keepLocalTopology(keepLocalOverviewSettings(await api('/api/check')));render()}
 function isProblem(x){return x&&x.status&&(x.status==='BAD'||x.status==='SLOW')}
-function calcUptime(kind,obj){let h=(state.history||[]).filter(x=>x.kind===kind&&(x.objectId?x.objectId===obj.id:x.name===obj.name));if(!h.length)return '—';let ok=h.filter(x=>x.ok).length;return ((ok/h.length)*100).toFixed(1)+'%'}
+function calcUptime(kind,obj){return obj.uptimeHours==null?'—':Number(obj.uptimeHours).toFixed(2)+'%'}
 
 
 function eventKind(e){
@@ -310,7 +316,7 @@ function portsSummary(x){let results=x.portResults||[];if(results.length)return 
 // fixes both.
 const previewColumnDefs={
   site:[
-    {key:'name',title:'Название',width:30,required:true,cell:x=>`<span class="previewName"><span class="colorDot" style="background:${esc(x.color||'#35f0ff')}"></span><span class="previewEllipsis" title="${esc(x.url)}">${esc(x.name)}</span></span>`},
+    {key:'name',title:'Название',width:30,required:true,cell:x=>`<span class="previewName"><span class="colorDot" style="background:${esc(x.color||'#35f0ff')}"></span><span class="previewEllipsis" title="${esc(x.url)}">${objectLink('site',x)}</span></span>`},
     {key:'status',title:'Статус',width:17,cell:x=>`<span class="${statusClass(x.status)}">${statusText(x.status)}</span>`},
     {key:'http',title:'HTTP',width:10,cell:x=>`${x.response||0} мс`},
     {key:'ping',title:'Ping',width:13,cell:x=>pingSummary(x)},
@@ -319,7 +325,7 @@ const previewColumnDefs={
     {key:'actions',title:'Действия',width:28,cell:(x,i,all)=>`<div class="previewRowActions"><button class="miniAction" onclick="openDiagnosticModal('site','${x.id}')">Диагностика</button>${pauseButton('site',x)}${orderButtons('site',x.id,i,all.length)}${previewDeleteButton('site',x.id)}</div>`}
   ],
   device:[
-    {key:'name',title:'Название',width:28,required:true,cell:x=>`<span class="previewName"><span class="colorDot" style="background:${esc(x.color||'#7c5cff')}"></span><span class="previewEllipsis" title="${esc(x.address)}">${esc(x.name)}</span></span>`},
+    {key:'name',title:'Название',width:28,required:true,cell:x=>`<span class="previewName"><span class="colorDot" style="background:${esc(x.color||'#7c5cff')}"></span><span class="previewEllipsis" title="${esc(x.address)}">${objectLink('router',x)}</span></span>`},
     {key:'address',title:'Адрес',width:17,cell:x=>esc(x.address)},
     {key:'status',title:'Статус',width:17,cell:x=>`<span class="${statusClass(x.status)}">${statusText(x.status)}</span>`},
     {key:'ping',title:'Ping',width:10,cell:x=>`${x.ping||0} мс`},
@@ -448,11 +454,11 @@ document.addEventListener('click',e=>{
 });
 renderTables=function(){
   let sites=state.sites||[],routers=state.routers||[];
-  let siteRows=sites.map((x,i)=>`<tr><td><span class="colorDot" style="background:${esc(x.color||'#35f0ff')}"></span>${esc(x.name)}</td><td>${esc(x.url)}</td><td>${serviceTypeText(x.serviceType||'website')} <span class="muted">${esc(x.checkPath||serviceCheckPath(x.serviceType))}</span></td><td class="${statusClass(x.status)}">${statusText(x.status)}</td><td>${x.code||0}</td><td>${x.response||0} мс</td><td>${pingSummary(x)}</td><td>${esc((x.dns||[]).join(', ')||'—')}</td><td>${sslSummary(x)}</td><td>${calcUptime('site',x)}</td><td><div class="rowActions wrap">${orderButtons('site',x.id,i,sites.length)}${pauseButton('site',x)}<button class="edit" onclick="openDiagnosticModal('site','${x.id}')">Диагностика</button><button class="edit" onclick="editSite('${x.id}')">Редактировать</button><button class="del" onclick="delSite('${x.id}')">Удалить</button></div></td></tr>`).join('');
-  if($('sitesTable'))$('sitesTable').innerHTML=table(siteRows,['Название','URL','Проверка','Статус','HTTP','Ответ','Ping','DNS','SSL','Аптайм','Действия']);
+  let siteRows=sites.map((x,i)=>`<tr><td><span class="colorDot" style="background:${esc(x.color||'#35f0ff')}"></span>${objectLink('site',x)}</td><td>${esc(x.url)}</td><td>${serviceTypeText(x.serviceType||'website')} <span class="muted">${esc(x.checkPath||serviceCheckPath(x.serviceType))}</span></td><td class="${statusClass(x.status)}">${statusText(x.status)}</td><td>${x.code||0}</td><td>${x.response||0} мс</td><td>${pingSummary(x)}</td><td>${esc((x.dns||[]).join(', ')||'—')}</td><td>${sslSummary(x)}</td><td>${calcUptime('site',x)}</td><td><div class="rowActions wrap">${orderButtons('site',x.id,i,sites.length)}${pauseButton('site',x)}<button class="edit" onclick="openDiagnosticModal('site','${x.id}')">Диагностика</button><button class="edit" onclick="editSite('${x.id}')">Редактировать</button><button class="del" onclick="delSite('${x.id}')">Удалить</button></div></td></tr>`).join('');
+  if($('sitesTable'))$('sitesTable').innerHTML=table(siteRows,['Название','URL','Проверка','Статус','HTTP','Ответ','Ping','DNS','SSL','Аптайм (24 ч*)','Действия']);
   if($('sitePreview')){$('sitePreview').innerHTML=previewTable('site',sites.slice(0,previewCount('site')));tuneActionsColumnWidth('sitePreview')}
-  let routerRows=routers.map((x,i)=>`<tr><td><span class="colorDot" style="background:${esc(x.color||'#7c5cff')}"></span>${esc(x.name)}</td><td>${esc(x.address)}</td><td>${portsSummary(x)}</td><td>${checkTypeText(x.checkType)}</td><td class="${statusClass(x.status)}">${statusText(x.status)}</td><td>${x.ping||0} мс</td><td>${calcUptime('router',x)}</td><td><div class="rowActions wrap">${orderButtons('router',x.id,i,routers.length)}${pauseButton('router',x)}<button class="edit" onclick="openDiagnosticModal('router','${x.id}')">Диагностика</button><button class="edit" onclick="editRouter('${x.id}')">Редактировать</button><button class="del" onclick="delRouter('${x.id}')">Удалить</button></div></td></tr>`).join('');
-  if($('routersTable'))$('routersTable').innerHTML=table(routerRows,['Название','Адрес','Порты','Проверка','Статус','Ping','Аптайм','Действия']);
+  let routerRows=routers.map((x,i)=>`<tr><td><span class="colorDot" style="background:${esc(x.color||'#7c5cff')}"></span>${objectLink('router',x)}</td><td>${esc(x.address)}</td><td>${portsSummary(x)}</td><td>${checkTypeText(x.checkType)}</td><td class="${statusClass(x.status)}">${statusText(x.status)}</td><td>${x.ping||0} мс</td><td>${calcUptime('router',x)}</td><td><div class="rowActions wrap">${orderButtons('router',x.id,i,routers.length)}${pauseButton('router',x)}<button class="edit" onclick="openDiagnosticModal('router','${x.id}')">Диагностика</button><button class="edit" onclick="editRouter('${x.id}')">Редактировать</button><button class="del" onclick="delRouter('${x.id}')">Удалить</button></div></td></tr>`).join('');
+  if($('routersTable'))$('routersTable').innerHTML=table(routerRows,['Название','Адрес','Порты','Проверка','Статус','Ping','Аптайм (24 ч*)','Действия']);
   if($('routerPreview')){$('routerPreview').innerHTML=previewTable('device',routers.slice(0,previewCount('device')));tuneActionsColumnWidth('routerPreview')}
   renderColumnPickers();
 }
@@ -481,17 +487,18 @@ function parseEventDate(e){
   }
   return null;
 }
-function renderEvents(){
-  let ev=[...(state.events||[])];
-  let hours=Number(($('eventHoursFilter')&&$('eventHoursFilter').value)||24);
-  if(hours>0){
-    let from=Date.now()-hours*60*60*1000;
-    ev=ev.filter(e=>{let d=parseEventDate(e);return !d || d.getTime()>=from});
-  }
-  let level=($('eventLevelFilter')&&$('eventLevelFilter').value)||'important';
-  if(level==='important') ev=ev.filter(e=>['bad','warn','recovered'].includes(e.level));
-  else if(level!=='all') ev=ev.filter(e=>(e.level||'ok')===level);
-  let html=ev.slice(0,300).map(e=>`<div class="event ${e.level||'ok'}"><b>${esc(formatEventDateTime(e))}</b> ${esc(eventText(e.text))} <small>${levelName(e.level||'ok')}</small></div>`).join('');
+let eventPage=0,eventVersion=0,eventFilter='';
+async function renderEvents(){
+  if(activePageId()!=='events')return;
+  const hours=Number($('eventHoursFilter').value),level=$('eventLevelFilter').value;
+  if(eventFilter!==hours+level){eventFilter=hours+level;eventPage=0}
+  const version=++eventVersion;
+  const ev=await api('/api/events',{hours,level,offset:eventPage*300});
+  if(eventVersion!==version)return;
+  $('prevEvents').disabled=!eventPage;
+  $('moreEvents').disabled=ev.length<=300;
+  $('eventNumber').textContent=eventPage+1;
+  let html=ev.slice(0,300).map(e=>`<div class="event ${esc(e.level||'ok')}"><b>${esc(formatEventDateTime(e))}</b> ${esc(eventText(e.text))} <small>${levelName(e.level||'ok')}</small></div>`).join('');
   $('eventsList').innerHTML=html||'<p>Событий за выбранный период нет.</p>';
 }
 async function clearEvents(){
@@ -1057,7 +1064,7 @@ function drawPieChart(ctx,d,info,W,H){
   ctx.fillStyle='#9fb0c8';ctx.font='11px Segoe UI';ctx.fillText(tr('последние значения'),cx,cy+11);
 }
 function drawCanvas(canvas,type,style='line',height=210,legendId=null,objectIds=null,rangeMinutes=null,yMax=null){
-  if(!canvas)return;
+  if(!canvas||!canvas.isConnected||canvas.closest('[hidden]'))return;
   if(Number(rangeMinutes||0)>0)ensureGraphHistory(type,rangeMinutes,objectIds);
   let ctx=canvas.getContext('2d'),ratio=devicePixelRatio||1;
   let W=canvas.clientWidth,H=Number(height)||210;
@@ -1406,16 +1413,12 @@ function downloadTextFile(name,text,type){
   let blob=new Blob([text],{type:type||'text/plain;charset=utf-8'});
   let a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href);
 }
-function reportRowsFor(kind,hours,sourceHistory=null){
-  let objects=kind==='site'?(state.sites||[]):(state.routers||[]);
-  let cutoff=Date.now()-Number(hours||24)*60*60*1000;
-  let allHistory=Array.isArray(sourceHistory)?sourceHistory:(state.history||[]);
-  return objects.map(obj=>{
-    let history=allHistory.filter(x=>x.kind===kind&&(x.objectId?x.objectId===obj.id:x.name===obj.name)).filter(x=>{let ms=historyMs(x);return !ms||ms>=cutoff});
-    let ok=history.filter(x=>x.ok).length,total=history.length;
-    let values=history.map(x=>Number(x.value||0)).filter(x=>x>0);
-    let avg=values.length?Math.round(values.reduce((a,b)=>a+b,0)/values.length):0;
-    return {name:obj.name||'',target:kind==='site'?obj.url:obj.address,status:statusText(obj.status),paused:!!obj.paused||obj.status==='PAUSED',uptime:total?((ok/total)*100).toFixed(1)+'%':'—',avg,checks:total,problems:history.filter(x=>x.status==='BAD'||x.status==='SLOW'||x.observedStatus==='BAD'||x.observedStatus==='SLOW').length};
+function reportRowsFor(kind,hours,stats){
+  return (kind==='site'?state.sites:state.routers).map(obj=>{
+    const row=stats.find(r=>r.kind===kind&&r.obj===obj.id)||stats.find(r=>r.kind===kind&&r.obj===obj.name);
+    return {name:obj.name,target:kind==='site'?obj.url:obj.address,status:statusText(obj.status),paused:obj.paused,
+      uptime:row?.checks?(100*row.successes/row.checks).toFixed(2)+'%':'—',avg:row?.samples?Math.round(row.amount/row.samples):0,
+      checks:row?.checks||0,problems:row?.problems||0};
   });
 }
 function csvEscape(v){
@@ -1434,9 +1437,8 @@ function reportSummary(hours,sourceHistory=null){
 }
 async function exportReport(format){
   let hours=Number($('reportPeriod')?.value||24),minutes=Math.max(1,Math.min(10080,hours*60));
-  let siteHistory=await api('/api/history/query',{kind:'site',minutes,full:true});
-  let deviceHistory=await api('/api/history/query',{kind:'router',minutes,full:true});
-  let summary=reportSummary(hours,[...(siteHistory.history||[]),...(deviceHistory.history||[])]),period=hours===168?'7 дней':'24 часа',stamp=new Date().toISOString().slice(0,10);
+  const stats=await api('/api/report',{hours});
+  let summary=reportSummary(hours,stats),period=hours===168?'7 дней':'24 часа',stamp=new Date().toISOString().slice(0,10);
   if(format==='csv'){
     let lines=[['Тип','Название','Адрес','Статус','Пауза','Аптайм','Средний отклик, мс','Проверок','Проблем'].map(csvEscape).join(';')];
     summary.siteRows.forEach(x=>lines.push(['Сайт',x.name,x.target,x.status,x.paused?'Да':'Нет',x.uptime,x.avg,x.checks,x.problems].map(csvEscape).join(';')));
@@ -1454,6 +1456,7 @@ render=function(){
   const language=(state.settings&&state.settings.language)||I18N.saved();
   I18N.set(language);
   renderBase();
+  renderHealth();
   I18N.apply();
 };
 function pad2(n){return String(n).padStart(2,'0')}
@@ -1782,7 +1785,7 @@ function renderMap(){
     let statusCls=obj?('linked-'+statusClass(obj.status)):'';
     let pendingCls=(mapConnectMode&&mapConnectFirst===n.id)?'connectPending':'';
     let menuOpenCls=(mapDisconnectMenuFor===n.id)?'menuOpen':'';
-    let linkBadge=obj?`<div class="mapNodeLinkBadge">${esc(statusText(obj.status))}</div>`:'';
+    let linkBadge=obj?`<div class="mapNodeLinkBadge">${esc(statusText(obj.status))} · ${Number(obj.response??obj.ping??0)} мс ${obj.rule?.parent?"↑ "+esc(state.routers.find(r=>r.id===obj.rule.parent)?.name||""):""}</div>`:'';
     let address=mapNodeAddress(n);
     let addrHtml=address?`<div class="mapNodeAddr">${esc(address)}</div>`:'';
     let safeNodeId=jsAttr(n.id);
@@ -1834,7 +1837,9 @@ function mapRedrawEdges(){
     let mx=(ax+bx)/2,my=(ay+by)/2;
     let dashed=e.style==='dashed';
     let safeEdgeId=jsAttr(e.id);
-    return `<line class="mapEdgeHit" x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}" onclick="mapEdgeClick('${safeEdgeId}')"></line><line class="mapEdgeLine ${dashed?'dashed':'wired'}" x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}"></line><g class="mapEdgePlay" transform="translate(${mx},${my})" onclick="event.stopPropagation();mapPingEdge('${safeEdgeId}')"><title>${esc(tr('Пропинговать по этой линии'))}</title><circle r="9"></circle><path d="M-3 -4.5 L5 0 L-3 4.5 Z"></path></g>`;
+    const ends=[mapLinkedObject(a),mapLinkedObject(b)].filter(Boolean);
+    const color=ends.some(x=>x.status==='BAD')?'#ff4667':ends.some(x=>x.status==='SLOW')?'#ffbf45':ends.length===2&&ends.every(x=>x.status==='OK')?'#46db9d':'';
+    return `<line class="mapEdgeHit" x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}" onclick="mapEdgeClick('${safeEdgeId}')"></line><line style="stroke:${color}" class="mapEdgeLine ${dashed?'dashed':'wired'}" x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}"></line><g class="mapEdgePlay" transform="translate(${mx},${my})" onclick="event.stopPropagation();mapPingEdge('${safeEdgeId}')"><title>${esc(tr('Пропинговать по этой линии'))}</title><circle r="9"></circle><path d="M-3 -4.5 L5 0 L-3 4.5 Z"></path></g>`;
   }).join('');
 }
 function mapAnimatePulse(ax,ay,bx,by,ok,durationMs){
@@ -1898,4 +1903,3 @@ async function mapPingEdge(edgeId){
   mapAnimatePulse(ax,ay,bx,by,!!result.ok,duration);
   setTimeout(()=>{mapShowPingLabel(bx,by,!!result.ok,result.ms,result.error)},duration);
 }
-

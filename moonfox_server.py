@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import contextlib
 import ipaddress
 import json
+import logging
+import logging.handlers
 import os
 import platform
 import random
+import queue
 import re
 import shutil
 import socket
@@ -36,7 +40,7 @@ DB_PATH = DATA_DIR / "moonfox.db"
 JSON_PATH = DATA_DIR / "db.json"
 APP_TITLE = "MoonFox monitor"
 APP_SUBTITLE = "Следит за системой, пока ты спишь."
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.7.5"
 
 DEFAULT_SETTINGS = {
     "title": APP_TITLE,
@@ -157,8 +161,36 @@ def json_loads(value: str | bytes | None, fallback=None):
         return fallback
 
 
+LOG = logging.getLogger("moonfox")
+LOG.addHandler(logging.NullHandler())
+
+
+def start_logging():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(
+        DATA_DIR / "moonfox.log", maxBytes=2 * 1024 * 1024,
+        backupCount=3, encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    messages = queue.Queue(maxsize=2000)
+
+    class BoundedQueueHandler(logging.handlers.QueueHandler):
+        def enqueue(self, record):
+            try:
+                self.queue.put_nowait(record)
+            except queue.Full:
+                pass  # Logging must never stall monitoring or HTTP responses.
+
+    LOG.handlers = [BoundedQueueHandler(messages)]
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
+    listener = logging.handlers.QueueListener(messages, handler)
+    listener.start()
+    return listener
+
+
 def log(message: str) -> None:
-    print(f"[{now_time()}] {message}", flush=True)
+    LOG.info(message)
 
 
 class Store:
@@ -241,10 +273,35 @@ class Store:
                   data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_history_kind_ts ON history(kind, ts_ms);
+                CREATE INDEX IF NOT EXISTS idx_history_ts_id ON history(ts_ms DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_history_kind_object_ts ON history(kind, object_id, ts_ms);
                 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
+                CREATE TABLE IF NOT EXISTS hourly(
+                    kind TEXT, obj TEXT, hour INTEGER, n INTEGER, up INTEGER,
+                    total REAL, samples INTEGER, low REAL, high REAL, problems INTEGER,
+                    PRIMARY KEY(kind,obj,hour));
+                CREATE TABLE IF NOT EXISTS incidents(
+                    id INTEGER PRIMARY KEY, kind TEXT, obj TEXT, name TEXT,
+                    started INTEGER, ended INTEGER, reason TEXT);
+                CREATE INDEX IF NOT EXISTS incident_open ON incidents(kind,obj,ended);
+                CREATE TRIGGER IF NOT EXISTS collect_hour AFTER INSERT ON history BEGIN
+                    INSERT INTO hourly VALUES(NEW.kind,coalesce(NEW.object_id,NEW.name,''),
+                        NEW.ts_ms/3600000,1,NEW.ok,NEW.value,NEW.value>0,NEW.value,NEW.value,
+                        coalesce(NEW.observed_status,NEW.status,'') IN ('BAD','SLOW'))
+                    ON CONFLICT(kind,obj,hour) DO UPDATE SET n=n+1,up=up+excluded.up,
+                        total=total+excluded.total,samples=samples+excluded.samples,
+                        low=min(low,excluded.low),high=max(high,excluded.high),
+                        problems=problems+excluded.problems;
+                END;
                 """
             )
+            if not self.get_meta(db, "hourlyReady"):
+                db.execute("""INSERT OR REPLACE INTO hourly
+                    SELECT kind,coalesce(object_id,name,''),ts_ms/3600000,count(*),sum(ok),
+                    sum(value),sum(value>0),min(value),max(value),
+                    sum(coalesce(observed_status,status,'') IN ('BAD','SLOW'))
+                    FROM history GROUP BY 1,2,3""")
+                self.set_meta(db, "hourlyReady", True)
             if self.get_meta(db, "settings") is None:
                 self.set_meta(db, "settings", DEFAULT_SETTINGS.copy())
             if self.get_meta(db, "migrated_from_json") is None:
@@ -252,10 +309,18 @@ class Store:
 
     def migrate_from_json_if_needed(self) -> None:
         with self.lock, self.session() as db:
-            if self.get_meta(db, "migrated_from_json") or not JSON_PATH.exists():
+            if self.get_meta(db, "migrated_from_json"):
+                return
+            # A legacy file must never replace a database already in use.
+            occupied = any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                           for table in ("sites", "routers", "graphs", "history", "events", "hourly", "incidents"))
+            if not JSON_PATH.exists() or occupied or self.get_meta(db, "settings") != DEFAULT_SETTINGS:
+                self.set_meta(db, "migrated_from_json", True)
                 return
             try:
-                data = json.loads(JSON_PATH.read_text(encoding="utf-8"))
+                data = json.loads(JSON_PATH.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid legacy configuration")
             except Exception as exc:
                 log(f"JSON migration skipped: {exc}")
                 self.set_meta(db, "migrated_from_json", True)
@@ -272,6 +337,8 @@ class Store:
                 db.execute(f"DELETE FROM {table}")
             db.execute("DELETE FROM events")
             db.execute("DELETE FROM history")
+            db.execute("DELETE FROM hourly")
+            db.execute("DELETE FROM incidents")
 
             for pos, item in enumerate(data.get("sites") or []):
                 item.setdefault("id", new_id())
@@ -344,8 +411,10 @@ class Store:
             clamp_int("deviceInterval", 30, 1, 86400)
             clamp_int("interval", 30, 1, 86400)
             clamp_int("timeout", 10, 1, 120)
+            clamp_int("failureConfirmChecks", 2, 1, 10)
             self.set_meta(db, "settings", settings)
-            self.prune_history(db, settings)
+            if any(k.startswith("history") for k in patch):
+                self.prune_history(db, settings)
             db.commit()
             return settings
 
@@ -413,6 +482,10 @@ class Store:
             if not row:
                 return None
             item = json_loads(row["data"], {})
+            if patch.get("paused") or any(k in patch and patch[k]!=item.get(k) for k in ("url","address","checkType","ports","serviceType")):
+                db.execute("UPDATE incidents SET ended=? WHERE kind=? AND obj=? AND ended IS NULL",
+                           (int(time.time()*1000),"site" if table=="sites" else "router",object_id))
+                item.update(status="WAIT",streak=0,sinceFailure=0)
             item.update(patch)
             db.execute(f"UPDATE {table} SET data=? WHERE id=?", (json_dumps(item), object_id))
             db.commit()
@@ -430,6 +503,8 @@ class Store:
             # (the original query) would also delete another site/device's history the moment
             # two objects happen to share a display name, which nothing prevents.
             db.execute("DELETE FROM history WHERE kind=? AND object_id=?", (kind, object_id))
+            db.execute("DELETE FROM hourly WHERE kind=? AND obj=?", (kind, object_id))
+            db.execute("DELETE FROM incidents WHERE kind=? AND obj=?", (kind, object_id))
             if name:
                 db.execute("DELETE FROM history WHERE kind=? AND object_id IS NULL AND name=?", (kind, name))
             db.commit()
@@ -452,7 +527,6 @@ class Store:
     def insert_event(self, db: sqlite3.Connection, text: str, level: str = "ok") -> None:
         event = {"time": now_time(), "date": datetime.now().strftime("%d.%m.%Y %H:%M:%S"), "ts": now_iso(), "text": text, "level": level or "ok"}
         db.execute("INSERT INTO events(ts_ms,data) VALUES(?,?)", (iso_to_ms(event["ts"]), json_dumps(event)))
-        db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY ts_ms DESC,id DESC LIMIT 80)")
 
     def insert_history_row(self, db: sqlite3.Connection, item: dict) -> None:
         ts = item.get("ts") or now_iso()
@@ -492,20 +566,21 @@ class Store:
             db.execute("DELETE FROM history WHERE ts_ms < ?", (cutoff_ms,))
 
     def maintenance(self, settings: dict | None = None, force: bool = False) -> None:
-        now = time.time()
+        now = time.monotonic()
         if not force and now - self.last_maintenance < 15 * 60:
             return
         with self.lock, self.session() as db:
             settings = settings or self.settings()
             self.prune_history(db, settings)
+            db.execute("DELETE FROM hourly WHERE hour<?", (int(time.time()/3600)-8760,))
+            db.execute("DELETE FROM events WHERE ts_ms<?", (int(time.time()*1000)-90*86400000,))
+            db.execute("DELETE FROM incidents WHERE ended<?", (int(time.time()*1000)-365*86400000,))
             db.commit()
             try:
                 db.execute("PRAGMA optimize")
             except Exception:
                 pass
-            wal_path = str(self.path) + "-wal"
-            wal_size = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
-            checkpoint = "TRUNCATE" if force or wal_size > 64 * 1024 * 1024 else "PASSIVE"
+            checkpoint = "TRUNCATE" if force else "PASSIVE"
             try:
                 db.execute(f"PRAGMA wal_checkpoint({checkpoint})")
             except Exception as exc:
@@ -530,6 +605,12 @@ class Store:
             events = [json_loads(r["data"], {}) for r in db.execute("SELECT data FROM events ORDER BY ts_ms DESC,id DESC LIMIT 80")]
             history = [json_loads(r["data"], {}) for r in db.execute("SELECT data FROM history ORDER BY ts_ms DESC,id DESC LIMIT 500")]
             history.reverse()
+            rates = {(r[0],r[1]): r[2] for r in db.execute(
+                "SELECT kind,obj,100.0*sum(up)/sum(n) FROM hourly WHERE hour>=? GROUP BY kind,obj",
+                (int(time.time()/3600)-23,))}
+            for kind, group in (("site", sites), ("router", routers)):
+                for obj in group:
+                    obj["uptimeHours"] = rates.get((kind,obj.get("id")), rates.get((kind,obj.get("name"))))
             total = db.execute("SELECT COUNT(*) AS c FROM history").fetchone()["c"]
             topology = self.get_meta(db, "topology") or {"nodes": [], "edges": []}
             return {"settings": settings, "sites": sites, "routers": routers, "events": events, "graphs": graphs, "history": history, "historyTotal": total, "historyMode": "sqlite", "topology": topology}
@@ -621,6 +702,9 @@ class Store:
         state = self.state_payload()
         with self.session() as db:
             state["history"] = [json_loads(r["data"], {}) for r in db.execute("SELECT data FROM history ORDER BY ts_ms ASC,id ASC")]
+            state["events"] = [json_loads(r[0],{}) for r in db.execute("SELECT data FROM events ORDER BY ts_ms DESC,id DESC")]
+            state["hourly"] = [dict(r) for r in db.execute("SELECT * FROM hourly")]
+            state["incidents"] = [dict(r) for r in db.execute("SELECT * FROM incidents")]
         return state
 
     def import_config(self, data: dict) -> None:
@@ -636,6 +720,8 @@ class Store:
                 db.execute(f"DELETE FROM {table}")
             db.execute("DELETE FROM events")
             db.execute("DELETE FROM history")
+            db.execute("DELETE FROM hourly")
+            db.execute("DELETE FROM incidents")
             for pos, item in enumerate(data.get("sites") or []):
                 item["id"] = safe_id(item.get("id")) or new_id()
                 db.execute("INSERT OR REPLACE INTO sites(id,position,data) VALUES(?,?,?)", (item["id"], pos, json_dumps(item)))
@@ -649,11 +735,19 @@ class Store:
                 db.execute("INSERT INTO events(ts_ms,data) VALUES(?,?)", (iso_to_ms(item.get("ts")) or int(time.time() * 1000), json_dumps(item)))
             for item in data.get("history") or []:
                 self.insert_history_row(db, item)
+            for row in data.get("hourly") or []:
+                db.execute("INSERT OR REPLACE INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    [row[k] for k in "kind obj hour n up total samples low high problems".split()])
+            for row in data.get("incidents") or []:
+                db.execute("INSERT INTO incidents VALUES(?,?,?,?,?,?,?)",
+                    [row[k] for k in "id kind obj name started ended reason".split()])
             db.commit()
 
     def clear_history(self) -> None:
         with self.lock, self.session() as db:
             db.execute("DELETE FROM history")
+            db.execute("DELETE FROM hourly")
+            db.execute("DELETE FROM incidents")
             db.execute("DELETE FROM events")
             db.commit()
 
@@ -662,6 +756,8 @@ class Store:
             db.execute("DELETE FROM sites")
             db.execute("DELETE FROM routers")
             db.execute("DELETE FROM history")
+            db.execute("DELETE FROM hourly")
+            db.execute("DELETE FROM incidents")
             db.execute("DELETE FROM events")
             db.execute("DELETE FROM graphs")
             graph = {"id": "main_graph", "title": "Общий график", "type": "site_response", "style": "line", "height": 260, "rangeMinutes": 60, "yMax": 0, "note": "", "objectIds": []}
@@ -843,10 +939,49 @@ def scan_network(subnet: str) -> dict:
     return {"subnet": str(network), "devices": devices, "scanned": len(hosts)}
 
 
+PORT_POOL = ThreadPoolExecutor(max_workers=12)
+STARTED = time.monotonic()
+
+
+def muted(rule):
+    a,b = rule.get("start"),rule.get("end")
+    t = now_time()[:5]
+    return a and b and (a<=t<b if a<=b else t>=a or t<b)
+
+
+def decide(item,hist,prev,settings):
+    rule = item.get("rule",{})
+    observed = hist["observedStatus"]
+    item["streak"] = int(item.get("streak",0))+1 if observed in ("BAD","SLOW") else 0
+    threshold = int(rule.get("confirm") or settings.get("failureConfirmChecks") or 2)
+    now = iso_to_ms(hist["ts"])
+    failing = bool(item["streak"])
+    item["sinceFailure"] = (item.get("sinceFailure") or now) if failing else 0
+    pending = item["streak"] < threshold or now-item["sinceFailure"] < rule.get("minutes",0)*60000
+    status = prev if failing and pending else observed
+    hist["status"] = item["status"] = status
+    item["observed"] = observed
+    item["lastMs"] = iso_to_ms(hist["ts"])
+    if prev == status:
+        return None
+    if status in ("BAD","SLOW"):
+        item["lastFailure"] = now_time()
+        reason = hist.get("error") or (f'Задержка {hist["value"]} мс' if hist["ok"] else "Недоступен")
+        return (f'{item["name"]}: {reason}', "bad" if status=="BAD" else "warn")
+    if prev in ("BAD","SLOW"):
+        return (f'{item["name"]}: восстановлено', "recovered")
+
+
 class Monitor:
     def __init__(self, store: Store):
         self.store = store
         self.stop_event = threading.Event()
+        self.busy = threading.Lock()
+        self.outbox = queue.Queue(256)
+        self.last_cycle = self.duration = 0
+        self.online = None
+        self.pending = 0
+        self.last_error = ""
         self.thread = None
         self.next_site_check = time.time() + self.site_interval()
         self.next_device_check = time.time() + self.device_interval()
@@ -861,6 +996,8 @@ class Monitor:
         return max(1, int(self.settings().get("deviceInterval") or self.settings().get("interval") or 30))
 
     def start(self) -> None:
+        for target in (deliver, background):
+            threading.Thread(target=target,args=(self,), daemon=True).start()
         self.thread = threading.Thread(target=self.loop, name="MoonFoxMonitor", daemon=True)
         self.thread.start()
 
@@ -893,7 +1030,28 @@ class Monitor:
                         self.next_device_check = time.time() + 30
             self.stop_event.wait(0.5)
 
+    def notify(self,msg):
+        try:
+            self.outbox.put_nowait(msg)
+        except queue.Full:
+            log("Telegram queue full")
+
     def check_all(self, check_sites=True, check_devices=True) -> None:
+        if not self.busy.acquire(False):
+            return
+        started = time.monotonic()
+        try:
+            self.run_checks(check_sites,check_devices)
+            self.last_cycle = now_iso()
+            self.last_error = ""
+        except Exception as exc:
+            self.last_error = type(exc).__name__
+            raise
+        finally:
+            self.duration = round(time.monotonic()-started,2)
+            self.busy.release()
+
+    def run_checks(self,check_sites,check_devices):
         # Network I/O (ping/HTTP/SSL/DNS) happens outside self.store.lock so that
         # slow or unreachable hosts can no longer block the rest of the app (adding
         # a site, saving settings, loading the dashboard) for the whole check cycle.
@@ -906,6 +1064,7 @@ class Monitor:
             site_rows = db.execute("SELECT id,position,data FROM sites ORDER BY position,id").fetchall() if check_sites else []
             router_rows = db.execute("SELECT id,position,data FROM routers ORDER BY position,id").fetchall() if check_devices else []
 
+        snapshots = {(table,r["id"]):r["data"] for table, rows in (("sites",site_rows),("routers",router_rows)) for r in rows}
         site_count = len(site_rows)
         device_count = len(router_rows)
         results = []
@@ -933,6 +1092,7 @@ class Monitor:
                 router_jobs.append(router)
 
         total_jobs = len(site_jobs) + len(router_jobs)
+        self.pending = total_jobs
         if total_jobs:
             with ThreadPoolExecutor(max_workers=min(32, total_jobs)) as pool:
                 futures = [pool.submit(self.compute_site, site, settings, timeout) for site in site_jobs]
@@ -944,15 +1104,34 @@ class Monitor:
                         # One bad object must not lose the results already computed
                         # for every other site/device in this cycle.
                         log("Check worker error:\n" + traceback.format_exc())
+                    finally:
+                        self.pending -= 1
 
         with self.store.lock, self.store.session() as db:
-            for table, item, hist, event in results:
-                db.execute(f"UPDATE {table} SET data=? WHERE id=?", (json_dumps(item), item["id"]))
+            alerts = []
+            for table,item,hist,event in results:
+                if not hist:
+                    continue
+                updated = db.execute(f"UPDATE {table} SET data=? WHERE id=? AND data=?",
+                    (json_dumps(item),item["id"],snapshots[table,item["id"]]))
+                if not updated.rowcount:
+                    continue
+                self.store.insert_history_row(db,hist)
                 if event:
-                    self.store.insert_event(db, event[0], event[1])
-                if hist:
-                    self.store.insert_history_row(db, hist)
+                    self.store.insert_event(db,*event)
+                    key = (hist["kind"],item["id"])
+                    if event[1]=="recovered":
+                        db.execute("UPDATE incidents SET ended=? WHERE kind=? AND obj=? AND ended IS NULL",(item["lastMs"],*key))
+                    elif not db.execute("SELECT 1 FROM incidents WHERE kind=? AND obj=? AND ended IS NULL",key).fetchone():
+                        db.execute("INSERT INTO incidents(kind,obj,name,started,reason) VALUES(?,?,?,?,?)",
+                            (*key,item["name"],item["lastMs"],event[0]))
+                    alerts.append((item,event[0]))
+            down = {r["id"] for r in db.execute("SELECT id,data FROM routers") if json_loads(r["data"],{}).get("status")=="BAD"}
             db.commit()
+        for item,msg in alerts:
+            rule = item.get("rule",{})
+            if settings.get("telegramEnabled") and settings.get("telegramToken") and not muted(rule) and rule.get("parent") not in down:
+                self.notify(msg)
         self.store.maintenance(settings)
         log(f"Check finished. Sites: {site_count}, devices: {device_count}")
 
@@ -984,16 +1163,16 @@ class Monitor:
                     code = int(getattr(resp, "status", 200))
                     resp.read(256)
             except urllib.error.HTTPError as exc:
-                # urlopen raises for any 4xx/5xx status instead of returning it, but a site that
-                # responds at all (even with an error page) is still "up" - only treat 500+ as down.
                 code = int(getattr(exc, "code", 0) or 0)
-            ok = 200 <= code < 500
+            ok = 200 <= code < 400 or (service == "homeassistant" and code == 401)
+            if not ok:
+                error = f"HTTP {code}"
         except Exception as exc:
             error = str(exc)
             ok = False
         ms = max(0, int((time.perf_counter() - started) * 1000))
-        warn = int(settings.get("siteWarn") or 1000)
-        crit = int(settings.get("siteCrit") or 3000)
+        warn = int(site.get("rule",{}).get("warn") or settings.get("siteWarn") or 1000)
+        crit = int(site.get("rule",{}).get("crit") or settings.get("siteCrit") or 3000)
         if not ok:
             status = "BAD"
         elif ms >= crit:
@@ -1010,25 +1189,23 @@ class Monitor:
             except ValueError:
                 ssl_port = 443
             site["ssl"] = ssl_info(host, ssl_port, min(timeout, 5))
-        event = None
-        if status in ("BAD", "SLOW"):
-            site["lastFailure"] = now_time()
-            if prev != status:
-                msg = f'Сайт "{site.get("name")}" {"недоступен" if status == "BAD" else "отвечает медленно"}'
-                event = (msg, "bad" if status == "BAD" else "warn")
-                send_telegram(settings, msg)
-        elif prev in ("BAD", "SLOW"):
-            msg = f'Сайт "{site.get("name")}" снова доступен'
-            event = (msg, "recovered")
-            send_telegram(settings, msg)
         hist = {"ts": now_iso(), "time": now_time(), "kind": "site", "objectId": site["id"], "name": site.get("name"), "value": ms, "ok": ok, "code": code, "status": status, "observedStatus": status}
         if error:
             hist["error"] = error
+        event = decide(site,hist,prev,settings)
         return hist, event
 
     def check_router_logic(self, router: dict, settings: dict, timeout: int):
         prev = router.get("status", "WAIT")
         address = str(router.get("address") or "").strip()
+        key = router.get("rule",{}).get("snmpEnv","")
+        if key and re.fullmatch("MOONFOX_SNMP_[A-Z0-9_]+",key):
+            try:
+                router["snmpUptime"] = snmp_uptime(address,os.environ[key])
+            except (OSError,ValueError,KeyError):
+                router["snmpUptime"] = None
+        else:
+            router.pop("snmpUptime",None)
         check_type = router.get("checkType") or "ping"
         ports = parse_ports(router.get("ports") or router.get("port"))
         ping_ok, ping_ms = (True, 0)
@@ -1036,14 +1213,13 @@ class Monitor:
             ping_ok, ping_ms = ping_host(address, min(timeout, 5))
         port_results = []
         port_ok = True
-        if check_type in ("tcp", "both") and ports:
-            for port in ports:
-                opened = tcp_check(address, port, min(timeout, 5))
-                port_results.append({"port": port, "open": opened})
-            port_ok = all(x["open"] for x in port_results)
+        if check_type in ("tcp", "both"):
+            jobs = [PORT_POOL.submit(tcp_check,address,p,min(timeout,5)) for p in ports]
+            port_results = [{"port":p,"open":job.result()} for p,job in zip(ports,jobs)]
+            port_ok = bool(ports) and all(x["open"] for x in port_results)
         ok = (ping_ok if check_type in ("ping", "both") else True) and port_ok
-        warn = int(settings.get("deviceWarn") or 150)
-        crit = int(settings.get("deviceCrit") or 300)
+        warn = int(router.get("rule",{}).get("warn") or settings.get("deviceWarn") or 150)
+        crit = int(router.get("rule",{}).get("crit") or settings.get("deviceCrit") or 300)
         if not ok:
             status = "BAD"
         elif check_type in ("ping", "both") and ping_ms >= crit:
@@ -1053,19 +1229,254 @@ class Monitor:
         else:
             status = "OK"
         router.update({"status": status, "ping": ping_ms, "checked": now_time(), "ports": ports, "port": ports[0] if ports else 0, "portOk": port_ok, "portResults": port_results, "checkType": check_type})
-        event = None
-        if status in ("BAD", "SLOW"):
-            router["lastFailure"] = now_time()
-            if prev != status:
-                msg = f'Устройство "{router.get("name")}" {"недоступно" if status == "BAD" else "высокий ping"}'
-                event = (msg, "bad" if status == "BAD" else "warn")
-                send_telegram(settings, msg)
-        elif prev in ("BAD", "SLOW"):
-            msg = f'Устройство "{router.get("name")}" снова доступно'
-            event = (msg, "recovered")
-            send_telegram(settings, msg)
         hist = {"ts": now_iso(), "time": now_time(), "kind": "router", "objectId": router["id"], "name": router.get("name"), "value": ping_ms, "ok": ok, "code": 0, "status": status, "observedStatus": status, "port": router.get("port", 0), "ports": ports, "portOk": port_ok}
+        if not ok:
+            hist["error"]="Нет ответа Ping" if not ping_ok else "TCP недоступен"
+        event = decide(router,hist,prev,settings)
         return hist, event
+
+
+def snmp_uptime(address,community):
+    # One read-only SNMPv2c GET for sysUpTime.0 on a configured device.
+    def tlv(tag,data):
+        if len(data)>127:
+            raise ValueError("SNMP field too long")
+        return bytes((tag,len(data)))+data
+
+    def read(data,tag):
+        if len(data)<2 or data[0]!=tag:
+            raise ValueError("SNMP tag")
+        n=data[1]
+        data=data[2:]
+        if n>=128:
+            size=n-128
+            if not 1<=size<=2:
+                raise ValueError("SNMP length")
+            n=int.from_bytes(data[:size],"big")
+            data=data[size:]
+        if len(data)<n:
+            raise ValueError("Short response")
+        return data[:n],data[n:]
+
+    oid=bytes.fromhex("2b06010201010300")
+    request=os.urandom(3)
+    key=community.encode()
+    var=tlv(48,tlv(48,tlv(6,oid)+tlv(5,b"")))
+    packet=tlv(48,tlv(2,b"\x01")+tlv(4,key)+tlv(160,tlv(2,request)+tlv(2,b"\0")*2+var))
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.connect((address,161))
+        sock.send(packet)
+        data,_=read(sock.recv(2048),48)
+    version,data=read(data,2)
+    token,data=read(data,4)
+    data,_=read(data,162)
+    rid,data=read(data,2)
+    error,data=read(data,2)
+    if version!=b"\1" or token!=key or rid!=request or error!=b"\0":
+        raise ValueError("SNMP response")
+    _,data=read(data,2)
+    data,_=read(data,48)
+    data,_=read(data,48)
+    name,data=read(data,6)
+    ticks,_=read(data,67)
+    if name!=oid or not 1<=len(ticks)<=5:
+        raise ValueError("SNMP uptime")
+    return int.from_bytes(ticks,"big")//100
+
+
+def backup(store):
+    folder = store.path.parent / "backups"
+    folder.mkdir(exist_ok=True)
+    target = folder / datetime.now().strftime("moonfox-%Y-%m-%d.db")
+    if target.exists():
+        return
+    temp = target.with_suffix(".tmp")
+    with store.session() as src, contextlib.closing(sqlite3.connect(temp)) as dst:
+        src.backup(dst,pages=256)
+        if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise ValueError("Invalid backup")
+    temp.replace(target)
+    for old in sorted(folder.glob("moonfox-????-??-??.db"))[:-7]:
+        old.unlink()
+
+
+def deliver(m):
+    while not m.stop_event.is_set():
+        try:
+            msg = m.outbox.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            if not send_telegram(m.settings(),msg[:4000]).get("ok"):
+                log("Telegram delivery failed")
+        except Exception:
+            log("Telegram worker error")
+
+
+COMMANDS = {"status":"Состояние", "sites":"Сайты", "devices":"Устройства",
+            "problems":"Проблемы", "check":"Проверить", "help":"Помощь"}
+
+
+def telegram_api(s,method,**payload):
+    url = f'https://api.telegram.org/bot{s["telegramToken"]}/{method}'
+    req = urllib.request.Request(url,json_dumps(payload).encode(),{"Content-Type":"application/json"})
+    with urllib.request.urlopen(req,timeout=10) as response:
+        result = json.load(response)
+    if not result.get("ok"):
+        raise ValueError("Telegram API")
+    return result["result"]
+
+
+def report(store,hours):
+    cutoff = int(time.time()*1000)-hours*3600000
+    boundary = (cutoff+3599999)//3600000
+    with store.session() as db:
+        return [dict(r) for r in db.execute("""
+            SELECT kind,obj,sum(n) checks,sum(up) successes,sum(problems) problems,
+                   sum(total) amount,sum(samples) samples FROM (
+                SELECT kind,obj,n,up,problems,total,samples FROM hourly WHERE hour>=?
+                UNION ALL
+                SELECT kind,coalesce(object_id,name,''),1,ok,
+                    coalesce(observed_status,status,'') IN ('BAD','SLOW'),value,value>0
+                FROM history WHERE ts_ms>=? AND ts_ms<?)
+            GROUP BY kind,obj""",(boundary,cutoff,boundary*3600000))]
+
+
+def bot_tick(m,s):
+    if s.get("dailyReport") and now_time()[:5]>=s.get("dailyTime","09:00"):
+        today = now_iso()[:10]
+        with m.store.session() as db:
+            if m.store.get_meta(db,"lastReport") != today:
+                rows = report(m.store,24)
+                n = sum(r["checks"] for r in rows)
+                up = sum(r["successes"] for r in rows)
+                problems = sum(r["problems"] for r in rows)
+                m.notify(f"MoonFox за сутки. Проверок {n}, успешных {up}, проблемных {problems}")
+                m.store.set_meta(db,"lastReport",today)
+    if not s.get("telegramCommandsEnabled"):
+        return
+    with m.store.session() as db:
+        offset = m.store.get_meta(db,"botOffset")
+    updates = telegram_api(s,"getUpdates",offset=offset if offset is not None else -1,timeout=0)
+    for update in updates:
+        msg = update.get("message",{})
+        if str(msg.get("chat",{}).get("id")) != str(s["telegramChat"]).strip():
+            continue
+        if time.time()-msg.get("date",0)>300:
+            continue
+        cmd = (msg.get("text","").split() or [""])[0].split("@")[0]
+        if cmd=="/help":
+            m.notify(" ".join("/"+k for k in COMMANDS))
+        elif cmd=="/check":
+            m.next_site_check = m.next_device_check = 0
+            m.notify("Запрошена проверка")
+        elif cmd in ("/status","/devices","/sites","/problems"):
+            items = (m.store.list_table("sites") if cmd!="/devices" else []) + (m.store.list_table("routers") if cmd!="/sites" else [])
+            m.notify("\n".join(f'{o["name"]}: {o.get("status","WAIT")}' for o in items
+                if cmd!="/problems" or o.get("status") in ("BAD","SLOW")) or "Нет записей")
+    if updates:
+        with m.store.lock,m.store.session() as db:
+            m.store.set_meta(db,"botOffset",updates[-1]["update_id"]+1)
+
+
+def background(m):
+    due = {}
+    while not m.stop_event.wait(2):
+        try:
+            s = m.settings()
+            now = time.monotonic()
+            if s.get("backupEnabled",True) and now>=due.get("backup",0):
+                due["backup"] = now+3600
+                backup(m.store)
+            if not s.get("internetCheck"):
+                m.online = None
+            elif now>=due.get("net",0):
+                due["net"] = now+60
+                m.online = any(tcp_check(host,443,2) for host in ("1.1.1.1","8.8.8.8"))
+            if s.get("telegramEnabled") and s.get("telegramToken") and s.get("telegramChat") and now>=due.get("bot",0):
+                due["bot"] = now+max(3,int(s.get("telegramCommandInterval") or 5))
+                bot_tick(m,s)
+        except Exception as exc:
+            log("Background service: "+type(exc).__name__)
+            m.stop_event.wait(10)
+
+
+def health(m):
+    files = sorted((DATA_DIR/"backups").glob("moonfox-*.db"))
+    return dict(uptime=int(time.monotonic()-STARTED),cycle=m.last_cycle,seconds=m.duration,
+        error=m.last_error,active=m.thread is not None and m.thread.is_alive(),busy=m.busy.locked(),
+        pending=m.pending,queue=m.outbox.qsize(),internet=m.online,db=m.store.path.stat().st_size,
+        cleanup=int(time.time()-time.monotonic()+m.store.last_maintenance) if m.store.last_maintenance else 0,
+        backup=files[-1].name if files else None,resources=resources())
+
+
+def resources():
+    result = {}
+    with contextlib.suppress(OSError):
+        result["freeGB"]=round(shutil.disk_usage(DATA_DIR).free/2**30,1)
+    if os.name!="nt":
+        return result
+    with contextlib.suppress(OSError,AttributeError):
+        info = (ctypes.c_size_t*12)()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1),
+                ctypes.byref(info),ctypes.sizeof(info)):
+            result["rssMB"] = round(info[2]/2**20,1)
+        memory = (ctypes.c_ulonglong*8)()
+        memory[0]=64
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
+            result["memoryPercent"] = memory[0]>>32
+    return result
+
+
+def details(store,body):
+    kind,obj = body.get("kind"),body.get("id")
+    with store.session() as db:
+        series = [dict(r) for r in db.execute("""SELECT hour,n,up,total,low,high,samples,problems
+            FROM hourly WHERE kind=? AND obj=? ORDER BY hour""",(kind,obj))]
+        incidents = [dict(r) for r in db.execute("""SELECT * FROM incidents
+            WHERE kind=? AND obj=? ORDER BY started DESC LIMIT 200""",(kind,obj))]
+        now=int(time.time()*1000)
+        duration={}
+        for days in (30,90,365):
+            start=now-days*86400000
+            duration[days]=db.execute("""SELECT coalesce(sum(min(coalesce(ended,?),?)-max(started,?)),0)
+                FROM incidents WHERE kind=? AND obj=? AND started<? AND (ended IS NULL OR ended>?)""",
+                (now,now,start,kind,obj,now,start)).fetchone()[0]
+    return dict(series=series,incidents=incidents,duration=duration)
+
+
+def save_rule(store,body):
+    table = "sites" if body.get("kind")=="site" else "routers"
+    obj = body["id"]
+    raw = body["rule"]
+    rule = {k:max(0,min(limit,int(raw.get(k) or 0))) for k,limit in
+            (("warn",1000000),("crit",1000000),("confirm",10))}
+    rule["minutes"]=max(0,min(1440,int(raw.get("minutes") or 0)))
+    if bool(raw.get("start"))!=bool(raw.get("end")):
+        return {"error":"Заполните обе границы периода тишины"}
+    settings=store.settings()
+    prefix="site" if table=="sites" else "device"
+    if (rule["warn"] or int(settings[prefix+"Warn"])) >= (rule["crit"] or int(settings[prefix+"Crit"])):
+        return {"error":"Критический порог должен быть выше предупреждения"}
+    for k in ("start","end"):
+        if raw.get(k):
+            rule[k]=datetime.strptime(raw[k],"%H:%M").strftime("%H:%M")
+    if table=="routers" and raw.get("snmpEnv"):
+        if not re.fullmatch("MOONFOX_SNMP_[A-Z0-9_]{1,48}",raw["snmpEnv"]):
+            return {"error":"Пример имени переменной MOONFOX_SNMP_NAS"}
+        rule["snmpEnv"]=raw["snmpEnv"]
+    parent = rule["parent"] = raw.get("parent")
+    with store.lock:
+        seen = {obj}
+        while parent:
+            router = store.get_object("routers",parent)
+            if not router or parent in seen:
+                return {"error":"Проверьте зависимость устройств"}
+            seen.add(parent)
+            parent = router.get("rule",{}).get("parent")
+        store.update_object(table,obj,{"rule":rule,"streak":0,"sinceFailure":0})
+    return {"ok":True}
 
 
 STORE = Store(DB_PATH)
@@ -1073,7 +1484,8 @@ MONITOR = Monitor(STORE)
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MoonFox/0.7.0"
+    server_version = f"MoonFox/{APP_VERSION}"
+    timeout = 30
 
     def log_message(self, fmt, *args):
         log(fmt % args)
@@ -1161,18 +1573,37 @@ class Handler(BaseHTTPRequestHandler):
     def api(self, path: str, method: str):
         body = self.read_json() if method == "POST" else {}
         if path == "/api/state":
-            return self.send_json(STORE.state_payload())
+            return self.send_json(dict(STORE.state_payload(),health=health(MONITOR)))
+        if path == "/api/report":
+            return self.send_json(report(STORE,168 if body.get("hours")==168 else 24))
+        if path == "/api/details":
+            return self.send_json(details(STORE,body))
+        if path == "/api/rule" and method=="POST":
+            return self.send_json(save_rule(STORE,body))
+        if path == "/api/events":
+            hours = min(2160,max(0,int(body.get("hours") or 0))) or 2160
+            level = body.get("level")
+            levels = ["bad","warn","recovered"] if level=="important" else ["bad","warn","recovered","ok"] if level=="all" else [level]
+            with STORE.session() as db:
+                rows = db.execute("""SELECT data FROM events WHERE ts_ms>=?
+                    AND json_extract(data,'$.level') IN (SELECT value FROM json_each(?))
+                    ORDER BY ts_ms DESC,id DESC LIMIT 301 OFFSET ?""",
+                    (int(time.time()*1000)-hours*3600000,json_dumps(levels),max(0,int(body.get("offset",0)))))
+                return self.send_json([json_loads(r[0],{}) for r in rows])
         if path == "/api/export/config":
             return self.send_json(STORE.export_config())
         if path == "/api/history/query":
             return self.send_json(STORE.history_query(body.get("kind", "site"), int(body.get("minutes") or 60), body.get("objectIds") or [], body.get("maxPoints") or 2500, bool(body.get("full"))))
         if path == "/api/check":
             MONITOR.check_all(True, True)
-            return self.send_json(STORE.state_payload())
+            return self.send_json(dict(STORE.state_payload(),health=health(MONITOR)))
         if path == "/api/settings/save":
-            STORE.save_settings(body)
-            MONITOR.next_site_check = time.time() + MONITOR.site_interval()
-            MONITOR.next_device_check = time.time() + MONITOR.device_interval()
+            before = STORE.settings()
+            after = STORE.save_settings(body)
+            if before["siteInterval"] != after["siteInterval"]:
+                MONITOR.next_site_check = time.time()+MONITOR.site_interval()
+            if before["deviceInterval"] != after["deviceInterval"]:
+                MONITOR.next_device_check = time.time()+MONITOR.device_interval()
             return self.send_json({"ok": True})
         if path == "/api/site/add":
             stype = service_type(body.get("serviceType"))
@@ -1283,7 +1714,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/telegram/test":
             return self.send_json(send_telegram(STORE.settings(), "Тестовое сообщение от MoonFox monitor. Telegram уведомления работают."))
         if path == "/api/telegram/commands/test":
-            return self.send_json({"ok": False, "error": "Telegram commands will be restored after the SQLite core is stabilized"})
+            s = STORE.settings()
+            if not s.get("telegramEnabled") or not s.get("telegramCommandsEnabled"):
+                return self.send_json({"ok":False,"error":"Включите команды и уведомления"})
+            try:
+                telegram_api(s,"setMyCommands",commands=[dict(command=k,description=v) for k,v in COMMANDS.items()])
+                return self.send_json(send_telegram(s," ".join("/"+k for k in COMMANDS)))
+            except Exception:
+                return self.send_json({"ok":False,"error":"Проверьте токен и соединение"})
         return self.send_json({"error": "unknown api"}, 404)
 
     def diagnostic(self, body: dict) -> dict:
@@ -1340,6 +1778,8 @@ class Handler(BaseHTTPRequestHandler):
             is_inside = full == ROOT or full.is_relative_to(ROOT)
         except Exception:
             is_inside = False
+        if full != ROOT/"index.html" and not any(full.is_relative_to(ROOT/d) for d in ("js","css","assets")):
+            return self.send_text("Not found",status=404)
         if not is_inside or not full.exists() or not full.is_file():
             return self.send_text("Not found", status=404)
         content_types = {
@@ -1362,12 +1802,21 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--managed", action="store_true")
     args = parser.parse_args()
+    log_listener = start_logging()
     settings = STORE.settings()
     port = args.port or int(settings.get("port") or 8000)
-    MONITOR.start()
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    MONITOR.start()
+    (DATA_DIR/"local-port.txt").write_text(str(port),encoding="ascii")
+    if args.managed:
+        def wait_stop():
+            sys.stdin.readline()
+            server.shutdown()
+        threading.Thread(target=wait_stop,daemon=True).start()
     url = f"http://127.0.0.1:{port}/"
+    print(f"MoonFox monitor: {url}\nLogs: {DATA_DIR / 'moonfox.log'}", flush=True)
     log(f"MoonFox SQLite backend started: {url}")
     if settings.get("autoOpen", True) and not args.no_open:
         try:

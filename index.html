@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>MoonFox monitor</title>
+  <link rel="stylesheet" href="/css/ops.css">
   <link rel="stylesheet" href="/css/style.css?v=20260825-1">
 </head>
 <body>
@@ -30,13 +31,16 @@
       <b class="miniTime" id="lastCheckSide">—</b>
       <small>Аптайм</small>
       <b class="miniTime" id="uptimeSide">0м</b>
-      <small>Версия 0.7.0</small></div>
+      <small>Версия 0.7.5</small></div>
   </aside>
 
   <main class="main">
     <header class="top">
       <div><h2 id="pageTitle">Обзор</h2><p id="pageDesc">Общая панель состояния мониторинга</p></div>
       <div class="topActions">
+        <button onclick="openLayout()">Виджеты</button>
+        <button onclick="toggleTV()">ТВ</button>
+        <button id="healthButton" onclick="openSystem()">Система</button>
         <span style="color:#9fb3d9;font-size:13px;margin-right:8px;align-self:center;">Обновление экрана:</span>
         <select id="autoSel" title="Обновление экрана"><option value="0">Выкл</option><option value="10">10 сек</option><option value="20">20 сек</option><option value="30">30 сек</option><option value="60">60 сек</option><option value="custom">Своё значение...</option></select>
         <button class="iconBtn" onclick="checkNow()" title="Обновить данные">⟳</button>
@@ -124,6 +128,9 @@
           </select>
           <button class="danger" onclick="clearEvents()">Очистить события</button>
         </div>
+        <button id="prevEvents" onclick="eventPage--;renderEvents()">Назад</button>
+        <span id="eventNumber"></span>
+        <button id="moreEvents" onclick="eventPage++;renderEvents()">Далее</button>
         <div id="eventsList"></div></div></section>
 
     <section id="settings" class="page"><h2>Настройки</h2><div id="settingsGrid" class="grid two">
@@ -238,7 +245,7 @@
         <label><input id="setOpen" type="checkbox"> Открывать браузер при запуске</label>
       </div>
 
-      <div class="panel"><h3>Данные</h3><p>База лежит в <b>data/db.json</b></p><div class="reportTools"><select id="reportPeriod"><option value="24">За 24 часа</option><option value="168">За 7 дней</option></select><button onclick="exportReport('html')">Сформировать отчёт HTML</button><button onclick="exportReport('csv')">Отчёт CSV</button></div><div class="rowActions wrap"><button onclick="exportConfig()">Экспорт конфигурации</button><button onclick="document.getElementById('importFile').click()">Импорт конфигурации</button><input id="importFile" type="file" accept="application/json,.json" style="display:none" onchange="importConfigFile(this)"></div><div class="dangerActions"><button class="danger" onclick="clearHistory()">Очистить историю графиков</button><button class="danger" onclick="resetAllData()">Удалить всё</button></div></div>
+      <div class="panel"><h3>Данные</h3><p>База лежит в <b>data/moonfox.db</b></p><div class="reportTools"><select id="reportPeriod"><option value="24">За 24 часа</option><option value="168">За 7 дней</option></select><button onclick="exportReport('html')">Сформировать отчёт HTML</button><button onclick="exportReport('csv')">Отчёт CSV</button></div><div class="rowActions wrap"><button onclick="exportConfig()">Экспорт конфигурации</button><button onclick="document.getElementById('importFile').click()">Импорт конфигурации</button><input id="importFile" type="file" accept="application/json,.json" style="display:none" onchange="importConfigFile(this)"></div><div class="dangerActions"><button class="danger" onclick="clearHistory()">Очистить историю графиков</button><button class="danger" onclick="resetAllData()">Удалить всё</button></div></div>
     </div><button class="save" onclick="saveSettings()">Сохранить настройки</button></section>
 
   </main>
@@ -325,7 +332,9 @@
       <div class="modalActions"><button onclick="closeNetworkScan()">Закрыть</button></div>
     </div>
   </div>
-  <script src="/js/i18n.js?v=20260825-1"></script>
-  <script src="/js/app.js?v=20260825-1"></script>
+  <script src="/js/i18n.js?v=0.7.5"></script>
+  <dialog id="ops"><button class="edit" style="float:right" onclick="this.parentNode.close()">Закрыть</button><div id="opsContent"></div></dialog>
+  <script src="/js/ops.js?v=1"></script>
+  <script src="/js/app.js?v=20261213-1"></script>
 </body>
 </html>

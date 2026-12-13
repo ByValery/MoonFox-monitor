@@ -5,7 +5,7 @@
     ['О программе MoonFox monitor','About MoonFox monitor'],
     ['🏠 Обзор','🏠 Overview'],['🌐 Сайты','🌐 Sites'],['🖧 Устройства','🖧 Devices'],['📈 Графики','📈 Charts'],['🔔 События','🔔 Events'],['⚙️ Настройки','⚙️ Settings'],
     ['Обзор','Overview'],['Сайты','Sites'],['Устройства','Devices'],['Графики','Charts'],['События','Events'],['Настройки','Settings'],
-    ['Система работает','System is running'],['Последняя проверка','Last check'],['Аптайм','Uptime'],['Версия 0.6.5','Version 0.6.5'],
+    ['Система работает','System is running'],['Последняя проверка','Last check'],['Аптайм','Uptime'],['Версия 0.7.5','Version 0.7.5'],
     ['Общая панель состояния мониторинга','Monitoring status dashboard'],
     ['Редактирование и проверка сайтов','Manage and check websites'],
     ['Ping-проверка роутеров, серверов, NAS, ПК и IP-узлов','Ping checks for routers, servers, NAS, PCs and IP nodes'],

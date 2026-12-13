@@ -10,13 +10,13 @@ if exist "%PYTHON_EXE%" (
   goto done
 )
 
-where py >nul 2>nul
+py -3 -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
 if not errorlevel 1 (
   py -3 "%SERVER_FILE%"
   goto done
 )
 
-where python >nul 2>nul
+python -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
 if not errorlevel 1 (
   python "%SERVER_FILE%"
   goto done
@@ -25,7 +25,7 @@ if not errorlevel 1 (
 echo.
 echo MoonFox monitor cannot find Python.
 echo Expected local runtime: runtime\python\python.exe
-echo Put portable Python into runtime\python or install Python 3.11+.
+echo Put portable Python into runtime\python or install Python 3.10+.
 
 :done
 pause

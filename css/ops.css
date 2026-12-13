@@ -1,0 +1,19 @@
+#ops{width:min(820px,94vw);max-height:88vh;overflow:auto;background:#101932;color:#ebf3ff;border:1px solid #354970;border-radius:20px;padding:24px;color-scheme:dark}
+#ops::backdrop{background:#030712bc}
+#ops label{display:block;margin:10px 0}
+#ops input:not([type=checkbox]),#ops select{display:block;width:100%;margin-top:5px}
+#ops .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+#ops .fields div,.widgetRow{background:#0b1226;padding:12px;border-radius:10px;margin-bottom:6px}
+#ops .fields strong{display:block;color:#73e8ef;font-size:18px}
+#ops .days{display:flex;flex-wrap:wrap;gap:4px;margin:12px 0}
+#ops .days span{width:15px;height:20px;border-radius:4px}
+#ops .widgetRow{display:flex;gap:10px;align-items:center;cursor:grab}
+#ops .widgetRow label{flex:1}
+body .objectLink{color:inherit;background:transparent;padding:0;border:0;text-align:left;font:inherit}
+body .objectLink:hover{color:#49ebff;text-decoration:underline}
+body.tv .sidebar,body.tv .top{display:none}
+body.tv .main{margin:0;width:100%}
+body.tv{display:block}
+#overview .wideWidget{grid-column:1/-1}
+#overview .panel[hidden]{display:none!important}
+#healthButton.offline{background:#882944}
